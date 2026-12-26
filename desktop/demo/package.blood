@@ -1,0 +1,14 @@
+/// `blood_icons_desktop_demo`: native desktop slice viewer for Blood Icons (`camera`, `rocket`, `bell`, `arrow-right`).
+Package {
+    name: "blood_icons_desktop_demo"
+    entry: "blood_icons_desktop_demo.main"
+    deps: [
+        Dep { name: "blood_icons" }
+        Dep { name: "blood_icons_desktop" }
+        Dep { name: "svg", source: .Git { url: "https://github.com/ShareX/blood", rev: "8b1648569dba2c38f7e45e5b8e54631c86facbe3", path: "pkg/svg" } }
+        Dep { name: "ui", source: .Git { url: "https://github.com/ShareX/blood", rev: "8b1648569dba2c38f7e45e5b8e54631c86facbe3", path: "pkg/ui" }, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    batches: [
+        Batch { name: "blood_icons_desktop_demo", include: ["desktop/demo/*.blood"] }
+    ]
+}

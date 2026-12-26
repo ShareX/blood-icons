@@ -1,0 +1,301 @@
+/// Interactive thin-slice window for `blood_icons_desktop`.
+/// Shows `camera`, `rocket`, `bell`, and `arrow-right` at crisp desktop sizes with hover/replay
+/// motion, fill presets (`0%`, rest, `100%`), dark/light toggle, and `--headless-render <out.png>`.
+namespace blood_icons_desktop_demo
+
+priv const WIN_W: f32 = 780.0
+priv const WIN_H: f32 = 420.0
+priv const TILE_BIG_PT: f64 = 96.0
+priv const TILE_SMALL_PT: f64 = 24.0
+priv const PAD_BIG_PT: f64 = 12.0
+priv const PAD_SMALL_PT: f64 = 4.0
+
+@derive(Copy, Eq)
+pub enum Msg {
+    PlayAll
+    PlayOne(u64)
+    ToggleTheme
+    SetFill(u8) // 0=empty, 1=rest, 2=full
+    Quit
+}
+
+priv struct Slot {
+    label: str,
+    move_label: str,
+    parsed: blood_icons_desktop.ParsedIcon,
+    hover_start_ns: u64 = 0u64,
+    animating: bool = false,
+    hovering: bool = false,
+    big_tex: ui.ImageId,
+    small_tex: ui.ImageId,
+}
+
+priv struct DemoState {
+    dark: bool = true,
+    fill_mode: u8 = 1u8, // 0=empty, 1=rest, 2=full
+    frame_scale: f64 = 2.0,
+    slots: Vec<Slot>,
+    renderer: blood_icons_desktop.Renderer,
+    status: str = "Idle (0 redraws)",
+    redraws: u64 = 0u64,
+    close_requested: bool = false,
+}
+
+priv fn fill_opt(mode: u8) -> Option<f64> {
+    match mode {
+        0u8 => .Some(0.0),
+        2u8 => .Some(1.0),
+        _ => .None,
+    }
+}
+
+priv fn ink_for(dark: bool) -> svg.Rgba8 {
+    if dark { svg.rgba(0xf4u8, 0xf4u8, 0xf5u8, 0xffu8) } else { svg.rgba(0x1cu8, 0x14u8, 0x15u8, 0xffu8) }
+}
+
+priv fn blood_for(dark: bool) -> svg.Rgba8 {
+    if dark { svg.rgba(0xdcu8, 0x1fu8, 0x3au8, 0xffu8) } else { svg.rgba(0xc8u8, 0x1eu8, 0x3au8, 0xffu8) }
+}
+
+priv fn render_slot_images(mut sh: ui.Window, mut st: DemoState, ix: u64, time_s: f64) -> bool needs { ui.WindowHost } {
+    let opts_big = blood_icons_desktop.Options {
+        size_pt: TILE_BIG_PT,
+        pad_pt: PAD_BIG_PT,
+        scale: st.frame_scale,
+        ink: ink_for(st.dark),
+        blood: blood_for(st.dark),
+        weight: .Regular,
+        fill: fill_opt(st.fill_mode),
+        time_s,
+        hovering: st.slots[ix].hovering,
+        reduced_motion: false,
+    }
+    let opts_small = blood_icons_desktop.Options {
+        size_pt: TILE_SMALL_PT,
+        pad_pt: PAD_SMALL_PT,
+        scale: st.frame_scale,
+        ..opts_big
+    }
+    let big = st.renderer.render(st.slots[ix].parsed, opts_big)
+    let small = st.renderer.render(st.slots[ix].parsed, opts_small)
+    st.slots[ix].big_tex = sh.replace_image(st.slots[ix].big_tex, big.pixels.view_of(), big.width, big.height)
+    st.slots[ix].small_tex = sh.replace_image(st.slots[ix].small_tex, small.pixels.view_of(), small.width, small.height)
+    big.done && small.done
+}
+
+priv fn render_all(mut sh: ui.Window, mut st: DemoState, fixed_t: f64) needs { ui.WindowHost } {
+    for i in 0u64..st.slots.len() {
+        let _ = render_slot_images(mut sh, mut st, i, fixed_t)
+        st.slots[i].animating = false
+    }
+    st.status = if fixed_t >= 0.0 { "Frozen frame t=${fixed_t}s" } else { "Idle (0 redraws)" }
+}
+
+priv fn draw_demo(st: DemoState, mut v: ui.View<Msg>) {
+    let bg = ui.Color.srgb(
+        if st.dark { 0x0au8 } else { 0xf7u8 },
+        if st.dark { 0x0au8 } else { 0xf3u8 },
+        if st.dark { 0x0au8 } else { 0xefu8 },
+        1.0,
+    )
+    let card_bg = ui.Color.srgb(
+        if st.dark { 0x10u8 } else { 0xffu8 },
+        if st.dark { 0x10u8 } else { 0xfdu8 },
+        if st.dark { 0x10u8 } else { 0xfbu8 },
+        1.0,
+    )
+    let border = ui.Color.srgb(
+        if st.dark { 0x26u8 } else { 0xe0u8 },
+        if st.dark { 0x26u8 } else { 0xd6u8 },
+        if st.dark { 0x26u8 } else { 0xccu8 },
+        1.0,
+    )
+    let fg = ui.Color.srgb(
+        if st.dark { 0xf4u8 } else { 0x1cu8 },
+        if st.dark { 0xf4u8 } else { 0x14u8 },
+        if st.dark { 0xf5u8 } else { 0x15u8 },
+        1.0,
+    )
+    let quiet = ui.Color.srgb(
+        if st.dark { 0x8au8 } else { 0x66u8 },
+        if st.dark { 0x8au8 } else { 0x5bu8 },
+        if st.dark { 0x8au8 } else { 0x5du8 },
+        1.0,
+    )
+    let root_s = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.all(20.0) })
+    let card_s = v.style(ui.Style { bg: .Some(card_bg), border: .Some(border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(14.0) })
+    let title_s = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Left), color: .Some(fg) })
+    let label_s = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Left), color: .Some(fg) })
+    let sub_s = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Left), color: .Some(quiet) })
+    let btn_s = v.style(ui.Style { bg: .Some(card_bg), border: .Some(border), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(14.0, 5.0), font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center), color: .Some(fg) })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: root_s }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("title", "blood-icons desktop slice", title_s)
+            v.spacer("hsp", .Fill, .Fixed { pt: 1.0 })
+            v.button_styled("f0", "0%", btn_s, .SetFill(0u8))
+            v.button_styled("f1", "Rest", btn_s, .SetFill(1u8))
+            v.button_styled("f2", "100%", btn_s, .SetFill(2u8))
+            v.button_styled("play", "Play all", btn_s, .PlayAll)
+            v.button_styled("theme", if st.dark { "Light" } else { "Dark" }, btn_s, .ToggleTheme)
+        }
+        v.row("grid", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+            for i in 0u64..st.slots.len() {
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: card_s }) { mut v =>
+                    let big_sz = (TILE_BIG_PT + PAD_BIG_PT * 2.0).to_f32()
+                    let sm_sz = (TILE_SMALL_PT + PAD_SMALL_PT * 2.0).to_f32()
+                    v.image("big", ui.Size { w: big_sz, h: big_sz }, st.slots[i].big_tex)
+                    v.row("meta", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.image("sm", ui.Size { w: sm_sz, h: sm_sz }, st.slots[i].small_tex)
+                        v.text("nm", st.slots[i].label, label_s)
+                    }
+                    v.text("mv", st.slots[i].move_label, sub_s)
+                    v.button_styled("go", "Play", btn_s, .PlayOne(i))
+                }
+            }
+        }
+        v.spacer("vsp", .Fixed { pt: 1.0 }, .Fill)
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("status", st.status, sub_s)
+            v.spacer("fsp", .Fill, .Fixed { pt: 1.0 })
+            v.text("renders", "frames drawn: ${st.redraws}", sub_s)
+        }
+    }
+}
+
+priv fn on_demo(mut st: DemoState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Quit => st.close_requested = true,
+        .ToggleTheme => st.dark = !st.dark,
+        .SetFill(m) => st.fill_mode = m,
+        .PlayAll => {
+            for s in mut st.slots {
+                s.animating = true
+                s.hovering = true
+                s.hover_start_ns = 0u64
+            }
+        },
+        .PlayOne(i) => {
+            if i < st.slots.len() {
+                st.slots[i].animating = true
+                st.slots[i].hovering = true
+                st.slots[i].hover_start_ns = 0u64
+            }
+        },
+    }
+    move cmds
+}
+
+priv fn make_slot(label: str, move_label: str, row: str) -> Option<Slot> {
+    let parsed = blood_icons_desktop.parse_row(row) ?? return .None
+    .Some(Slot {
+        label: label.clone(),
+        move_label: move_label.clone(),
+        parsed,
+        big_tex: ui.ImageId.none(),
+        small_tex: ui.ImageId.none(),
+    })
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    let out_png: str = ""
+    let dark = true
+    let fill_mode: u8 = 1u8
+    let fixed_t: f64 = -1.0
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--headless-render" && i + 1 < args.len() {
+            out_png = args[i + 1].clone()
+            i += 2
+        } else if a == "--light" {
+            dark = false
+            i += 1
+        } else if a == "--fill" && i + 1 < args.len() {
+            if args[i + 1] == "0" { fill_mode = 0u8 }
+            else if args[i + 1] == "1" { fill_mode = 2u8 }
+            else { fill_mode = 1u8 }
+            i += 2
+        } else if a == "--time" && i + 1 < args.len() {
+            fixed_t = std.num.parse_f64(args[i + 1]) ?? -1.0
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let slots: Vec<Slot> = []
+    if make_slot("camera", "bi-blink + bi-look", blood_icons.art.CAMERA) is .Some(s) { slots.push(move s) }
+    if make_slot("rocket", "bi-launch", blood_icons.art.ROCKET) is .Some(s) { slots.push(move s) }
+    if make_slot("bell", "bi-swing + bi-clap", blood_icons.art.BELL) is .Some(s) { slots.push(move s) }
+    if make_slot("arrow-right", "bi-go bi-r (open)", blood_icons.art.ARROW_RIGHT) is .Some(s) { slots.push(move s) }
+
+    let st = DemoState {
+        dark,
+        fill_mode,
+        slots,
+        renderer: blood_icons_desktop.renderer_new(),
+    }
+
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(WIN_W, WIN_H, "blood-icons desktop slice", if st.dark { .Dark } else { .Light }, .Standard {})
+        if !sh.is_open() { return 2u8 }
+        let sc = ui.Scene.open<Msg>(64, WIN_W, WIN_H)
+        let text = ui.OutlineText { advance: 8.5 }
+        let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+
+        render_all(mut sh, mut st, fixed_t)
+        let init_kind = sc.step_with(st, mut sh, text, draw_demo)
+        if !out_png.is_empty() {
+            let _ = sh.present_offscreen(mut sc, init_kind, false)
+            let ok = sh.screenshot(out_png)
+            sh.close()
+            return if ok { 0u8 } else { 3u8 }
+        }
+        let _ = sh.present(mut sc, init_kind, false)
+        st.redraws = 1u64
+
+        let open = true
+        while open && !st.close_requested {
+            let any_anim = false
+            for idx in 0u64..st.slots.len() {
+                if st.slots[idx].animating { any_anim = true }
+            }
+            let wait_ms: u64 = if any_anim { 16u64 } else { 60u64 }
+            let prev_dark = st.dark
+            let prev_fill = st.fill_mode
+            open = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+                sh.poll_inputs_with(wait_ms, mut into, mut sc, mut st, text, draw_demo, on_demo)
+            }
+            if !open || st.close_requested { break }
+
+            let now_ns = std.sys.Clock.now()
+            let dirty = (st.dark != prev_dark) || (st.fill_mode != prev_fill)
+            if dirty {
+                render_all(mut sh, mut st, -1.0)
+            }
+            let still_anim = false
+            for idx in 0u64..st.slots.len() {
+                if st.slots[idx].animating {
+                    if st.slots[idx].hover_start_ns == 0u64 { st.slots[idx].hover_start_ns = now_ns }
+                    let elapsed = (now_ns - st.slots[idx].hover_start_ns).to_f64() / 1_000_000_000.0
+                    let done = render_slot_images(mut sh, mut st, idx, elapsed)
+                    dirty = true
+                    if done { st.slots[idx].animating = false } else { still_anim = true }
+                }
+            }
+            if dirty {
+                st.status = if still_anim { "Animating..." } else { "Idle (0 redraws)" }
+                st.redraws += 1u64
+                let kind = sc.step_with(st, mut sh, text, draw_demo)
+                if !(kind is ui.engine.FrameKind.Idle) {
+                    let _ = sh.present(mut sc, kind, still_anim)
+                }
+            }
+        }
+        sh.close()
+    }
+    0u8
+}
