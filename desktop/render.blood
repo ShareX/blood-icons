@@ -135,20 +135,58 @@ priv fn apply_alpha_mask(mut src: svg.Canvas, mask: svg.Canvas) {
     }
 }
 
-/// Re-tints premultiplied `src` pixels below the dipped line `(0, ly) -> (24, ry)` from ink to blood.
+/// Computes the transform origin `(px, py)` for a loose part matching CSS `style/icons.css`.
+pub fn part_pivot(p: Part) -> (f64, f64) {
+    match (p.origin_x, p.origin_y) {
+        (.Some(x), .Some(y)) => (x, y),
+        _ => {
+            let bb = svg.path_bbox(p.ink)
+            let w = bb.max_x - bb.min_x
+            let h = bb.max_y - bb.min_y
+            if p.move_name == "bi-write" {
+                (bb.min_x, bb.min_y + h * 0.5)
+            } else if p.move_name == "bi-lift" {
+                (bb.min_x + w * 0.9, bb.max_y)
+            } else if p.move_name == "bi-clap" {
+                (bb.min_x + w * 0.5, bb.min_y - h * 3.0)
+            } else {
+                (bb.min_x + w * 0.5, bb.min_y + h * 0.5)
+            }
+        }
+    }
+}
+
+/// Evaluates the signed distance (in output px) below the CSS dipped polygon line
+/// spanning viewBox `x = -12` (`-50%`) to `x = 36` (`150%`) inside `.bi-body` coordinates.
+pub fn dip_signed_dist_px(
+    inv_body_tf: svg.Transform,
+    px: f64,
+    py: f64,
+    lvl_y: f64,
+    left_dy: f64,
+    right_dy: f64,
+    vb_scale: f64,
+) -> f64 {
+    let vp = inv_body_tf.apply(px, py)
+    let u = (vp.x + 12.0) / 48.0
+    let line_y = lvl_y + left_dy + (right_dy - left_dy) * u
+    (vp.y - line_y) * vb_scale
+}
+
+/// Re-tints premultiplied `src` pixels below the dipped line in `.bi-body` space from ink to blood.
 priv fn dip_layer(
     mut src: svg.Canvas,
     blood_premul: u32,
-    y_left_px: f64,
-    y_right_px: f64,
-    x0_px: f64,
-    span_x_px: f64,
+    inv_body_tf: svg.Transform,
+    lvl_y: f64,
+    left_dy: f64,
+    right_dy: f64,
+    vb_scale: f64,
 ) {
     let br = (blood_premul & 0xffu32).to_f64()
     let bg = ((blood_premul >> 8) & 0xffu32).to_f64()
     let bb = ((blood_premul >> 16) & 0xffu32).to_f64()
     let ba = ((blood_premul >> 24) & 0xffu32).to_f64()
-    let dy = y_right_px - y_left_px
     let w = src.width
     let h = src.height
     let y: u64 = 0
@@ -160,10 +198,7 @@ priv fn dip_layer(
             let a = src.pixels[off + 3].to_u32()
             if a > 0u32 {
                 let px = x.to_f64() + 0.5
-                let u = if span_x_px > 0.0 { (px - x0_px) / span_x_px } else { 0.0 }
-                let line_y = y_left_px + dy * u
-                // Signed distance below the line (+1 inside wet region, -1 inside dry region).
-                let sd = py - line_y
+                let sd = dip_signed_dist_px(inv_body_tf, px, py, lvl_y, left_dy, right_dy, vb_scale)
                 let wet = clamp01(0.5 + sd)
                 if wet > 0.0 {
                     let af = a.to_f64() / 255.0
@@ -271,13 +306,7 @@ pub fn Renderer.render_move(mut r: Renderer, icon: ParsedIcon, move_name: str, o
         for p in icon.parts {
             let (ppose, pdone) = sample_part(p.move_name, p.index, opts.time_s, opts.reduced_motion)
             if !pdone { done = false }
-            let (px, py) = match (p.origin_x, p.origin_y) {
-                (.Some(x), .Some(y)) => (x, y),
-                _ => {
-                    let bb = svg.path_bbox(p.ink)
-                    ((bb.min_x + bb.max_x) * 0.5, (bb.min_y + bb.max_y) * 0.5)
-                }
-            }
+            let (px, py) = part_pivot(p)
             let part_tf = svg.tf_mul(body_tf, pose_transform(ppose, px, py))
             let part_ink = svg.pack_premul(opts.ink, sample.body.opacity * ppose.opacity)
             fill_and_stroke(mut r.out, mut r.rsc, mut r.ssc, mut r.stroke_out, p.ink, part_tf, part_ink, sw)
@@ -291,21 +320,14 @@ pub fn Renderer.render_move(mut r: Renderer, icon: ParsedIcon, move_name: str, o
         for p in icon.parts {
             let (ppose, pdone) = sample_part(p.move_name, p.index, opts.time_s, opts.reduced_motion)
             if !pdone { done = false }
-            let (px, py) = match (p.origin_x, p.origin_y) {
-                (.Some(x), .Some(y)) => (x, y),
-                _ => {
-                    let bb = svg.path_bbox(p.ink)
-                    ((bb.min_x + bb.max_x) * 0.5, (bb.min_y + bb.max_y) * 0.5)
-                }
-            }
+            let (px, py) = part_pivot(p)
             let part_tf = svg.tf_mul(body_tf, pose_transform(ppose, px, py))
             let part_ink = svg.pack_premul(opts.ink, sample.body.opacity * ppose.opacity)
             fill_and_stroke(mut r.layer, mut r.rsc, mut r.ssc, mut r.stroke_out, p.ink, part_tf, part_ink, sw)
         }
         if show_blood {
-            let ly_px = pad_px + (lvl_y + sample.blood.left_dy) * vb_scale
-            let ry_px = pad_px + (lvl_y + sample.blood.right_dy) * vb_scale
-            dip_layer(mut r.layer, blood_premul, ly_px, ry_px, pad_px, size * sc)
+            let inv_body_tf = body_tf.invert() ?? svg.tf_identity()
+            dip_layer(mut r.layer, blood_premul, inv_body_tf, lvl_y, sample.blood.left_dy, sample.blood.right_dy, vb_scale)
         }
         svg.composite_layer(mut r.out, r.layer, 1.0)
     }

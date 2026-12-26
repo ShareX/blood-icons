@@ -3,9 +3,11 @@
 Package {
     name: "blood_icons_desktop"
     deps: [
-        Dep { name: "blood_icons" }
         Dep { name: "svg", source: .Git { url: "https://github.com/ShareX/blood", rev: "8b1648569dba2c38f7e45e5b8e54631c86facbe3", path: "pkg/svg" } }
         Dep { name: "motion", source: .Git { url: "https://github.com/ShareX/blood", rev: "8b1648569dba2c38f7e45e5b8e54631c86facbe3", path: "pkg/motion" } }
+    ]
+    test_deps: [
+        Dep { name: "blood_icons" }
     ]
     src: "."
     caps: []

@@ -189,3 +189,38 @@ test "all 2234 icon rows decode cleanly with desktop parser" {
     }
     assert checked == 2234
 }
+
+test "part pivots match CSS transform-origin and dip line matches -50%..150% body space" {
+    let box_p = svg.path_buf_new(8)
+    box_p.move_to(4.0, 6.0)
+    box_p.line_to(14.0, 6.0)
+    box_p.line_to(14.0, 16.0)
+    box_p.line_to(4.0, 16.0)
+    box_p.close()
+
+    // bi-write pivots at 0% 50% (left edge, vertical middle)
+    let (wx, wy) = part_pivot(Part { move_ix: 42, move_name: "bi-write", index: 0, origin_x: .None, origin_y: .None, ink: box_p.clone() })
+    assert near(wx, 4.0, 0.01) && near(wy, 11.0, 0.01)
+
+    // bi-lift pivots at 90% 100%
+    let (lx, ly) = part_pivot(Part { move_ix: 21, move_name: "bi-lift", index: 0, origin_x: .None, origin_y: .None, ink: box_p.clone() })
+    assert near(lx, 13.0, 0.01) && near(ly, 16.0, 0.01)
+
+    // bi-clap pivots at 50% -300%
+    let (cx, cy) = part_pivot(Part { move_ix: 3, move_name: "bi-clap", index: 0, origin_x: .None, origin_y: .None, ink: box_p.clone() })
+    assert near(cx, 9.0, 0.01) && near(cy, -24.0, 0.01)
+
+    // Explicit @ pivot overrides CSS default
+    let (ox, oy) = part_pivot(Part { move_ix: 42, move_name: "bi-write", index: 0, origin_x: .Some(12.0), origin_y: .Some(2.0), ink: box_p })
+    assert near(ox, 12.0, 0.01) && near(oy, 2.0, 0.01)
+
+    // Dip line spans x = -12 to x = 36 (48 viewBox units) and follows body rotation.
+    let id_inv = svg.tf_identity()
+    // At x = 0 (u = 12/48 = 0.25), y = lvl + 0.25 * (right - left)
+    let sd_at_zero = dip_signed_dist_px(id_inv, 0.0, 12.0, 12.0, 2.4, -9.12, 1.0)
+    assert near(sd_at_zero, -(2.4 + 0.25 * (-9.12 - 2.4)), 0.01)
+    // Rotated 90 deg clockwise around (12, 12): screen point (12, 20) maps to viewBox (20, 12) which is on line_y=12
+    let rot_inv = pose_transform(Pose { tx: 0.0, ty: 0.0, rot_deg: 90.0, sx: 1.0, sy: 1.0, skew_x_deg: 0.0, skew_y_deg: 0.0, opacity: 1.0 }, 12.0, 12.0).invert() ?? svg.tf_identity()
+    let sd_rot = dip_signed_dist_px(rot_inv, 12.0, 20.0, 12.0, 0.0, 0.0, 1.0)
+    assert near(sd_rot, 0.0, 0.01)
+}
