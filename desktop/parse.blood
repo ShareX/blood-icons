@@ -1,0 +1,172 @@
+/// Decodes a compact `blood_icons.art.*` row directly into `svg.PathBuf` shapes without
+/// serializing or re-parsing XML. Matches `src/draw.blood` byte-for-byte.
+namespace blood_icons_desktop
+
+/// The liquid surface and body below it, wide enough to slosh across the 24x24 viewBox.
+priv const WAVE_D: str = "M-24 0c1.4-.9 2.6-.8 3.9 0s2.4.7 3.7-.2 2.9-.6 4.4.2c1.4-.9 2.6-.8 3.9 0s2.4.7 3.7-.2 2.9-.6 4.4.2c1.4-.9 2.6-.8 3.9 0s2.4.7 3.7-.2 2.9-.6 4.4.2c1.4-.9 2.6-.8 3.9 0s2.4.7 3.7-.2 2.9-.6 4.4.2c1.4-.9 2.6-.8 3.9 0s2.4.7 3.7-.2 2.9-.6 4.4.2V40H-24z"
+
+/// Move names matching `src/moves.blood` in index order.
+priv const MOVE_NAMES: [str; 43] = [
+    "bi-beat", "bi-blink", "bi-bounce", "bi-clap", "bi-drive", "bi-fall", "bi-flap", "bi-flicker",
+    "bi-flip", "bi-float", "bi-go bi-d", "bi-go bi-dl", "bi-go bi-dr", "bi-go bi-l", "bi-go bi-r",
+    "bi-go bi-u", "bi-go bi-ul", "bi-go bi-ur", "bi-guard", "bi-hop", "bi-launch", "bi-lift",
+    "bi-look", "bi-nudge", "bi-open", "bi-pop", "bi-pour", "bi-press", "bi-pulse", "bi-rattle",
+    "bi-roll", "bi-seek", "bi-shake", "bi-spin", "bi-stretch", "bi-sway", "bi-swing", "bi-talk",
+    "bi-turn", "bi-twinkle", "bi-whirl", "bi-wiggle", "bi-write",
+]
+
+/// A loose sub-part with its own staggered animation and optional pivot in viewBox coordinates.
+pub struct Part {
+    pub move_ix: i64,
+    pub move_name: str,
+    pub index: u64,
+    pub origin_x: Option<f64>,
+    pub origin_y: Option<f64>,
+    pub ink: svg.PathBuf,
+}
+
+/// Decoded geometry for one icon row on the 24x24 viewBox.
+pub struct ParsedIcon {
+    pub slug: str,
+    pub move_ix: i64,
+    pub move_name: str,
+    /// Resting liquid surface Y coordinate in 24x24 viewBox units (0 = full, 24 = empty).
+    pub level: f64,
+    /// Closed vessel clip path; empty for open (dipped) drawings.
+    pub room: svg.PathBuf,
+    pub ink: svg.PathBuf,
+    pub parts: Vec<Part>,
+}
+
+/// Returns whether this icon uses a closed vessel clip (`true`) or open dipping (`false`).
+pub fn ParsedIcon.has_vessel(icon: ParsedIcon) -> bool {
+    !icon.room.is_empty()
+}
+
+/// Returns the move class name for a raw index, or `""` if out of range.
+pub fn move_name_at(ix: i64) -> str {
+    if ix < 0 || ix >= MOVE_NAMES.len().to_i64() {
+        return ""
+    }
+    MOVE_NAMES[ix.to_u64()].clone()
+}
+
+/// Parses `WAVE_D` once into a reusable `svg.PathBuf`.
+pub fn wave_path() -> svg.PathBuf {
+    let out = svg.path_buf_new(48)
+    let bytes: [u8] = WAVE_D
+    svg.parse_path_d(bytes, svg.Span { start: 0, end: bytes.len() }, mut out)
+    out
+}
+
+@derive(Copy)
+priv struct Reader { at: u64 }
+
+@inline
+priv fn Reader.next(mut r: Reader, b: [u8]) -> u8 {
+    if r.at >= b.len() { return '|' }
+    r.at += 1
+    b[r.at - 1]
+}
+
+priv fn Reader.two(mut r: Reader, b: [u8]) -> i64 {
+    let hi = r.next(b).to_i64()
+    (hi - 33) * 90 + r.next(b).to_i64() - 33
+}
+
+priv fn Reader.move_ix(mut r: Reader, b: [u8]) -> i64 {
+    r.next(b).to_i64() - 33
+}
+
+/// Decodes one or more closed relative cubic bezier subpaths until `|` or EOF.
+priv fn Reader.lines(mut r: Reader, b: [u8], mut out: svg.PathBuf) {
+    loop {
+        if r.at >= b.len() { return }
+        if b[r.at] == '|' {
+            r.at += 1
+            return
+        }
+        let x0 = (r.two(b) - 4050).to_f64() * 0.05
+        let y0 = (r.two(b) - 4050).to_f64() * 0.05
+        out.move_to(x0, y0)
+        let cx = x0
+        let cy = y0
+        loop {
+            if r.at >= b.len() || b[r.at] == '|' { break }
+            let c1 = r.next(b)
+            if c1 == '}' { break }
+            let dx1 = (if c1 == '~' { r.two(b) - 4050 } else { c1.to_i64() - 78 }).to_f64() * 0.05
+            let dy1 = read_delta(mut r, b)
+            let dx2 = read_delta(mut r, b)
+            let dy2 = read_delta(mut r, b)
+            let dx = read_delta(mut r, b)
+            let dy = read_delta(mut r, b)
+            out.cubic_to(cx + dx1, cy + dy1, cx + dx2, cy + dy2, cx + dx, cy + dy)
+            cx = cx + dx
+            cy = cy + dy
+        }
+        out.close()
+    }
+}
+
+priv fn read_delta(mut r: Reader, b: [u8]) -> f64 {
+    if r.at >= b.len() || b[r.at] == '|' || b[r.at] == '}' { return 0.0 }
+    let c = r.next(b)
+    (if c == '~' { r.two(b) - 4050 } else { c.to_i64() - 78 }).to_f64() * 0.05
+}
+
+priv fn Reader.ink(mut r: Reader, b: [u8], mut out: svg.PathBuf) {
+    if r.at < b.len() && b[r.at] == '|' {
+        r.at += 1
+        return
+    }
+    r.lines(b, mut out)
+}
+
+/// Decodes a `blood_icons.art.*` row into geometry, or `.None` if the row has no tab separator.
+pub fn parse_row(row: str) -> Option<ParsedIcon> {
+    let tab = row.find("\t") ?? return .None
+    let slug = row[0..tab].clone()
+    let b: [u8] = row
+    let r = Reader { at: tab + 1 }
+    let body_ix = r.move_ix(b)
+    let level_raw = r.two(b)
+    // `draw.blood` writes `level_raw * 10` hundredths = `level_raw / 10.0` viewBox px.
+    let level = level_raw.to_f64() * 0.1
+    let room = svg.path_buf_new(32)
+    r.lines(b, mut room)
+    let ink = svg.path_buf_new(64)
+    r.ink(b, mut ink)
+    let parts: Vec<Part> = []
+    let part_ix: u64 = 0
+    while r.at < b.len() {
+        let pm = r.move_ix(b)
+        let flag = r.next(b)
+        let ox: Option<f64> = .None
+        let oy: Option<f64> = .None
+        if flag == '@' {
+            ox = .Some(r.two(b).to_f64() * 0.1)
+            oy = .Some(r.two(b).to_f64() * 0.1)
+        }
+        let pink = svg.path_buf_new(24)
+        r.ink(b, mut pink)
+        parts.push(Part {
+            move_ix: pm,
+            move_name: move_name_at(pm),
+            index: part_ix,
+            origin_x: ox,
+            origin_y: oy,
+            ink: move pink,
+        })
+        part_ix += 1
+    }
+    .Some(ParsedIcon {
+        slug,
+        move_ix: body_ix,
+        move_name: move_name_at(body_ix),
+        level,
+        room,
+        ink,
+        parts,
+    })
+}

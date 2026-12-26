@@ -1,0 +1,759 @@
+/// Evaluates CSS keyframe animations from `style/icons.css` using `pkg/motion` Bezier curves.
+/// Implements all 43 move classes from `src/moves.blood` plus `bi-slosh` and open `bi-dry`/`bi-wet`.
+namespace blood_icons_desktop
+
+/// Local transform state in 24x24 viewBox units.
+@derive(Copy)
+pub struct Pose {
+    pub tx: f64,
+    pub ty: f64,
+    pub rot_deg: f64,
+    pub sx: f64,
+    pub sy: f64,
+    pub skew_x_deg: f64,
+    pub skew_y_deg: f64,
+    pub opacity: f64,
+}
+
+pub fn pose_identity() -> Pose {
+    Pose { tx: 0.0, ty: 0.0, rot_deg: 0.0, sx: 1.0, sy: 1.0, skew_x_deg: 0.0, skew_y_deg: 0.0, opacity: 1.0 }
+}
+
+/// Blood surface state for closed vessels (`tx`, `ty`, `rot_deg`) and open dipping (`right_dy`, `left_dy`).
+/// For open drawings, `right_dy` and `left_dy` are offsets in viewBox px from the resting level line
+/// (matching CSS `calc(var(--l) + pct)` where 100% = 24px).
+@derive(Copy)
+pub struct BloodPose {
+    pub tx: f64,
+    pub ty: f64,
+    pub rot_deg: f64,
+    pub left_dy: f64,
+    pub right_dy: f64,
+}
+
+pub fn blood_pose_rest() -> BloodPose {
+    BloodPose { tx: 0.0, ty: 0.0, rot_deg: 0.0, left_dy: 0.0, right_dy: 0.0 }
+}
+
+/// Combined sample at time `time_s` since hover start.
+pub struct MotionSample {
+    pub body: Pose,
+    pub blood: BloodPose,
+    pub done: bool,
+}
+
+priv fn clamp01(v: f64) -> f64 {
+    if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
+}
+
+priv fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+priv fn ease_css(x1: f32, y1: f32, x2: f32, y2: f32, u: f64) -> f64 {
+    motion.ease_at(motion.Ease.Bezier { x1, y1, x2, y2 }, clamp01(u).to_f32()).to_f64()
+}
+
+/// CSS `ease-out` = `cubic-bezier(0, 0, 0.58, 1)`.
+priv fn ease_out(u: f64) -> f64 {
+    ease_css(0.0, 0.0, 0.58, 1.0, u)
+}
+
+/// CSS `cubic-bezier(.3, .7, .3, 1)` used by slosh and go.
+priv fn ease_slosh(u: f64) -> f64 {
+    ease_css(0.3, 0.7, 0.3, 1.0, u)
+}
+
+/// CSS `cubic-bezier(.4, 0, .2, 1)` used by launch, spin, flip.
+priv fn ease_std(u: f64) -> f64 {
+    ease_css(0.4, 0.0, 0.2, 1.0, u)
+}
+
+/// CSS `ease-in-out` = `cubic-bezier(0.42, 0, 0.58, 1)`.
+priv fn ease_in_out(u: f64) -> f64 {
+    ease_css(0.42, 0.0, 0.58, 1.0, u)
+}
+
+/// Progress in `[0, 1]` within one keyframe segment `[s0, s1]` using the given timing curve.
+priv fn seg_u(p: f64, s0: f64, s1: f64, curve: u8) -> f64 {
+    let raw = clamp01((p - s0) / (s1 - s0))
+    match curve {
+        1u8 => ease_out(raw),
+        2u8 => ease_slosh(raw),
+        3u8 => ease_std(raw),
+        4u8 => ease_in_out(raw),
+        _ => raw,
+    }
+}
+
+/// Builds a `svg.Transform` applying `pose` around pivot `(px, py)`.
+pub fn pose_transform(pose: Pose, px: f64, py: f64) -> svg.Transform {
+    let t = svg.tf_translate(px + pose.tx, py + pose.ty)
+    let t = if pose.rot_deg != 0.0 { svg.tf_mul(t, svg.tf_rotate_deg(pose.rot_deg)) } else { t }
+    let t = if pose.skew_x_deg != 0.0 { svg.tf_mul(t, svg.tf_skew_x_deg(pose.skew_x_deg)) } else { t }
+    let t = if pose.skew_y_deg != 0.0 { svg.tf_mul(t, svg.tf_skew_y_deg(pose.skew_y_deg)) } else { t }
+    let t = if pose.sx != 1.0 || pose.sy != 1.0 { svg.tf_mul(t, svg.tf_scale(pose.sx, pose.sy)) } else { t }
+    svg.tf_mul(t, svg.tf_translate(-px, -py))
+}
+
+/// Returns the default body transform origin `(px, py)` matching CSS rules in `style/icons.css`.
+pub fn body_origin(move_name: str) -> (f64, f64) {
+    if move_name == "bi-swing" { (12.0, 2.0) }
+    else if move_name == "bi-talk" { (4.0, 21.0) }
+    else if move_name == "bi-open" { (2.0, 12.0) }
+    else if move_name == "bi-hop" || move_name == "bi-pour" || move_name == "bi-sway" { (12.0, 22.0) }
+    else if move_name == "bi-write" { (0.0, 12.0) }
+    else if move_name == "bi-lift" { (21.6, 24.0) }
+    else { (12.0, 12.0) }
+}
+
+/// Evaluates `bi-slosh` (0.9s) and open `bi-dry`/`bi-wet` (0.9s), keeping the hovered rise at rest.
+pub fn sample_blood(time_s: f64, hovering: bool, reduced_motion: bool) -> (BloodPose, bool) {
+    if reduced_motion || time_s < 0.0 {
+        return (blood_pose_rest(), true)
+    }
+    let dur = 0.9
+    if time_s >= dur {
+        if hovering {
+            // CSS steady hover state: translate(-7.8px, -3px), dipped line -9% (-2.16px).
+            return (BloodPose { tx: -7.8, ty: -3.0, rot_deg: 0.0, left_dy: -2.16, right_dy: -2.16 }, true)
+        }
+        return (blood_pose_rest(), true)
+    }
+    let p = time_s / dur
+    // CSS @keyframes bi-slosh:
+    // 0%: (0, 0, 0deg) -> 25%: (-5, -4.6, 9deg) -> 50%: (-9, -2.4, -7deg)
+    // -> 75%: (-7, -3.4, 3deg) -> 100%: (-7.8, -3, 0deg)
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    let rot: f64 = 0.0
+    if p <= 0.25 {
+        let u = seg_u(p, 0.0, 0.25, 2u8)
+        tx = lerp(0.0, -5.0, u)
+        ty = lerp(0.0, -4.6, u)
+        rot = lerp(0.0, 9.0, u)
+    } else if p <= 0.50 {
+        let u = seg_u(p, 0.25, 0.50, 2u8)
+        tx = lerp(-5.0, -9.0, u)
+        ty = lerp(-4.6, -2.4, u)
+        rot = lerp(9.0, -7.0, u)
+    } else if p <= 0.75 {
+        let u = seg_u(p, 0.50, 0.75, 2u8)
+        tx = lerp(-9.0, -7.0, u)
+        ty = lerp(-2.4, -3.4, u)
+        rot = lerp(-7.0, 3.0, u)
+    } else {
+        let u = seg_u(p, 0.75, 1.0, 2u8)
+        tx = lerp(-7.0, -7.8, u)
+        ty = lerp(-3.4, -3.0, u)
+        rot = lerp(3.0, 0.0, u)
+    }
+    // CSS @keyframes bi-dry / bi-wet (percentages of 24px viewBox):
+    // 0%: (0, 0) -> 25%: left +10% (+2.4), right -38% (-9.12)
+    // -> 55%: left -26% (-6.24), right +8% (+1.92) -> 100%: (-9%, -9%) = (-2.16, -2.16)
+    let ldy: f64 = 0.0
+    let rdy: f64 = 0.0
+    if p <= 0.25 {
+        let u = seg_u(p, 0.0, 0.25, 2u8)
+        ldy = lerp(0.0, 2.4, u)
+        rdy = lerp(0.0, -9.12, u)
+    } else if p <= 0.55 {
+        let u = seg_u(p, 0.25, 0.55, 2u8)
+        ldy = lerp(2.4, -6.24, u)
+        rdy = lerp(-9.12, 1.92, u)
+    } else {
+        let u = seg_u(p, 0.55, 1.0, 2u8)
+        ldy = lerp(-6.24, -2.16, u)
+        rdy = lerp(1.92, -2.16, u)
+    }
+    (BloodPose { tx, ty, rot_deg: rot, left_dy: ldy, right_dy: rdy }, false)
+}
+
+/// Duration in seconds for a body or part move name (`0.0` if unknown).
+pub fn move_duration(move_name: str) -> f64 {
+    if move_name == "bi-beat" { 0.7 }
+    else if move_name == "bi-blink" { 0.45 }
+    else if move_name == "bi-bounce" { 0.6 }
+    else if move_name == "bi-clap" { 0.9 }
+    else if move_name == "bi-drive" { 0.7 }
+    else if move_name == "bi-fall" { 0.6 }
+    else if move_name == "bi-flap" { 0.7 }
+    else if move_name == "bi-flicker" { 0.6 }
+    else if move_name == "bi-flip" { 0.7 }
+    else if move_name == "bi-float" { 0.9 }
+    else if move_name.starts_with("bi-go ") { 0.55 }
+    else if move_name == "bi-guard" { 0.55 }
+    else if move_name == "bi-hop" { 0.6 }
+    else if move_name == "bi-launch" { 0.7 }
+    else if move_name == "bi-lift" { 0.7 }
+    else if move_name == "bi-look" { 0.9 }
+    else if move_name == "bi-nudge" { 0.6 }
+    else if move_name == "bi-open" { 0.7 }
+    else if move_name == "bi-pop" { 0.6 }
+    else if move_name == "bi-pour" { 0.9 }
+    else if move_name == "bi-press" { 0.4 }
+    else if move_name == "bi-pulse" { 0.6 }
+    else if move_name == "bi-rattle" || move_name == "bi-shake" { 0.45 }
+    else if move_name == "bi-roll" { 0.8 }
+    else if move_name == "bi-seek" { 0.8 }
+    else if move_name == "bi-spin" || move_name == "bi-turn" { 0.8 }
+    else if move_name == "bi-stretch" { 0.5 }
+    else if move_name == "bi-sway" { 0.9 }
+    else if move_name == "bi-swing" { 0.9 }
+    else if move_name == "bi-talk" { 0.6 }
+    else if move_name == "bi-tilt" { 0.7 }
+    else if move_name == "bi-twinkle" { 0.6 }
+    else if move_name == "bi-whirl" { 0.6 }
+    else if move_name == "bi-wiggle" { 0.6 }
+    else if move_name == "bi-write" { 0.6 }
+    else { 0.0 }
+}
+
+/// Evaluates one move class at local elapsed time `local_t` (after any part stagger delay).
+/// Returns `(pose, done)`.
+pub fn sample_move(move_name: str, local_t: f64) -> (Pose, bool) {
+    let dur = move_duration(move_name)
+    if dur <= 0.0 || local_t < 0.0 {
+        return (pose_identity(), dur <= 0.0)
+    }
+    if local_t >= dur {
+        return (pose_identity(), true)
+    }
+    let p = local_t / dur
+    let out = pose_identity()
+    if move_name == "bi-beat" {
+        let s: f64 = 1.0
+        if p <= 0.18 { s = lerp(1.0, 1.16, seg_u(p, 0.0, 0.18, 1u8)) }
+        else if p <= 0.36 { s = lerp(1.16, 0.97, seg_u(p, 0.18, 0.36, 1u8)) }
+        else if p <= 0.54 { s = lerp(0.97, 1.10, seg_u(p, 0.36, 0.54, 1u8)) }
+        else { s = lerp(1.10, 1.0, seg_u(p, 0.54, 1.0, 1u8)) }
+        out.sx = s
+        out.sy = s
+        return (out, false)
+    }
+    if move_name == "bi-bounce" {
+        if p <= 0.35 { out.ty = lerp(0.0, -2.2, seg_u(p, 0.0, 0.35, 1u8)) }
+        else if p <= 0.70 { out.ty = lerp(-2.2, 0.4, seg_u(p, 0.35, 0.70, 1u8)) }
+        else { out.ty = lerp(0.4, 0.0, seg_u(p, 0.70, 1.0, 1u8)) }
+        return (out, false)
+    }
+    if move_name == "bi-drive" {
+        if p <= 0.20 {
+            let u = seg_u(p, 0.0, 0.20, 4u8)
+            out.tx = lerp(0.0, -1.6, u)
+            out.rot_deg = lerp(0.0, -3.0, u)
+        } else if p <= 0.55 {
+            let u = seg_u(p, 0.20, 0.55, 4u8)
+            out.tx = lerp(-1.6, 3.0, u)
+            out.ty = lerp(0.0, -0.5, u)
+            out.rot_deg = lerp(-3.0, 2.0, u)
+        } else if p <= 0.75 {
+            let u = seg_u(p, 0.55, 0.75, 4u8)
+            out.tx = lerp(3.0, 2.0, u)
+            out.ty = lerp(-0.5, 0.2, u)
+            out.rot_deg = lerp(2.0, 0.0, u)
+        } else {
+            let u = seg_u(p, 0.75, 1.0, 4u8)
+            out.tx = lerp(2.0, 0.0, u)
+            out.ty = lerp(0.2, 0.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-fall" {
+        if p <= 0.34 {
+            let u = seg_u(p, 0.0, 0.34, 1u8)
+            out.ty = lerp(0.0, 3.0, u)
+            out.opacity = lerp(1.0, 0.0, u)
+        } else if p <= 0.36 {
+            let u = seg_u(p, 0.34, 0.36, 1u8)
+            out.ty = lerp(3.0, -3.4, u)
+            out.opacity = 0.0
+        } else if p <= 0.80 {
+            let u = seg_u(p, 0.36, 0.80, 1u8)
+            out.ty = lerp(-3.4, 0.6, u)
+            out.opacity = lerp(0.0, 1.0, u)
+        } else {
+            out.ty = lerp(0.6, 0.0, seg_u(p, 0.80, 1.0, 1u8))
+        }
+        return (out, false)
+    }
+    if move_name == "bi-flap" {
+        if p <= 0.25 {
+            let u = seg_u(p, 0.0, 0.25, 1u8)
+            out.rot_deg = lerp(0.0, -5.0, u)
+            out.skew_x_deg = lerp(0.0, -8.0, u)
+        } else if p <= 0.55 {
+            let u = seg_u(p, 0.25, 0.55, 1u8)
+            out.rot_deg = lerp(-5.0, 3.0, u)
+            out.skew_x_deg = lerp(-8.0, 6.0, u)
+        } else if p <= 0.80 {
+            let u = seg_u(p, 0.55, 0.80, 1u8)
+            out.rot_deg = lerp(3.0, 0.0, u)
+            out.skew_x_deg = lerp(6.0, -2.0, u)
+        } else {
+            out.skew_x_deg = lerp(-2.0, 0.0, seg_u(p, 0.80, 1.0, 1u8))
+        }
+        return (out, false)
+    }
+    if move_name == "bi-flicker" {
+        if p <= 0.12 {
+            let u = seg_u(p, 0.0, 0.12, 0u8)
+            out.sx = lerp(1.0, 1.08, u)
+            out.sy = lerp(1.0, 1.12, u)
+            out.opacity = lerp(1.0, 0.65, u)
+        } else if p <= 0.24 {
+            let u = seg_u(p, 0.12, 0.24, 0u8)
+            out.sx = lerp(1.08, 1.0, u)
+            out.sy = lerp(1.12, 1.0, u)
+            out.opacity = lerp(0.65, 1.0, u)
+        } else if p <= 0.40 {
+            let u = seg_u(p, 0.24, 0.40, 0u8)
+            out.sx = lerp(1.0, 0.96, u)
+            out.sy = lerp(1.0, 0.96, u)
+            out.opacity = lerp(1.0, 0.75, u)
+        } else if p <= 0.55 {
+            let u = seg_u(p, 0.40, 0.55, 0u8)
+            out.sx = lerp(0.96, 1.07, u)
+            out.sy = lerp(0.96, 1.07, u)
+            out.opacity = lerp(0.75, 1.0, u)
+        } else {
+            let u = seg_u(p, 0.55, 1.0, 0u8)
+            out.sx = lerp(1.07, 1.0, u)
+            out.sy = lerp(1.07, 1.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-flip" {
+        if p <= 0.50 { out.sx = lerp(1.0, -1.0, seg_u(p, 0.0, 0.50, 3u8)) }
+        else { out.sx = lerp(-1.0, 1.0, seg_u(p, 0.50, 1.0, 3u8)) }
+        return (out, false)
+    }
+    if move_name == "bi-float" {
+        if p <= 0.35 {
+            let u = seg_u(p, 0.0, 0.35, 4u8)
+            out.tx = lerp(0.0, 1.4, u)
+            out.ty = lerp(0.0, -2.0, u)
+        } else if p <= 0.70 {
+            let u = seg_u(p, 0.35, 0.70, 4u8)
+            out.tx = lerp(1.4, -1.0, u)
+            out.ty = lerp(-2.0, -0.8, u)
+        } else {
+            let u = seg_u(p, 0.70, 1.0, 4u8)
+            out.tx = lerp(-1.0, 0.0, u)
+            out.ty = lerp(-0.8, 0.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-guard" {
+        let s: f64 = 1.0
+        if p <= 0.25 { s = lerp(1.0, 0.88, seg_u(p, 0.0, 0.25, 1u8)) }
+        else if p <= 0.60 { s = lerp(0.88, 1.12, seg_u(p, 0.25, 0.60, 1u8)) }
+        else { s = lerp(1.12, 1.0, seg_u(p, 0.60, 1.0, 1u8)) }
+        out.sx = s
+        out.sy = s
+        return (out, false)
+    }
+    if move_name == "bi-hop" {
+        if p <= 0.20 {
+            let u = seg_u(p, 0.0, 0.20, 1u8)
+            out.sx = lerp(1.0, 1.08, u)
+            out.sy = lerp(1.0, 0.88, u)
+        } else if p <= 0.50 {
+            let u = seg_u(p, 0.20, 0.50, 1u8)
+            out.ty = lerp(0.0, -3.6, u)
+            out.sx = lerp(1.08, 0.96, u)
+            out.sy = lerp(0.88, 1.05, u)
+        } else if p <= 0.78 {
+            let u = seg_u(p, 0.50, 0.78, 1u8)
+            out.ty = lerp(-3.6, 0.0, u)
+            out.sx = lerp(0.96, 1.05, u)
+            out.sy = lerp(1.05, 0.94, u)
+        } else {
+            let u = seg_u(p, 0.78, 1.0, 1u8)
+            out.sx = lerp(1.05, 1.0, u)
+            out.sy = lerp(0.94, 1.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-lift" {
+        if p <= 0.35 {
+            let u = seg_u(p, 0.0, 0.35, 1u8)
+            out.ty = lerp(0.0, -2.4, u)
+            out.rot_deg = lerp(0.0, 14.0, u)
+        } else if p <= 0.70 {
+            let u = seg_u(p, 0.35, 0.70, 1u8)
+            out.ty = lerp(-2.4, -0.6, u)
+            out.rot_deg = lerp(14.0, 3.0, u)
+        } else {
+            let u = seg_u(p, 0.70, 1.0, 1u8)
+            out.ty = lerp(-0.6, 0.0, u)
+            out.rot_deg = lerp(3.0, 0.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-nudge" {
+        let s: f64 = 1.0
+        if p <= 0.35 { s = lerp(1.0, 0.95, seg_u(p, 0.0, 0.35, 1u8)) }
+        else if p <= 0.68 { s = lerp(0.95, 1.06, seg_u(p, 0.35, 0.68, 1u8)) }
+        else { s = lerp(1.06, 1.0, seg_u(p, 0.68, 1.0, 1u8)) }
+        out.sx = s
+        out.sy = s
+        return (out, false)
+    }
+    if move_name == "bi-open" {
+        if p <= 0.30 {
+            let u = seg_u(p, 0.0, 0.30, 1u8)
+            out.skew_y_deg = lerp(0.0, -7.0, u)
+            out.sx = lerp(1.0, 0.86, u)
+        } else if p <= 0.65 {
+            let u = seg_u(p, 0.30, 0.65, 1u8)
+            out.skew_y_deg = lerp(-7.0, 3.0, u)
+            out.sx = lerp(0.86, 1.04, u)
+        } else {
+            let u = seg_u(p, 0.65, 1.0, 1u8)
+            out.skew_y_deg = lerp(3.0, 0.0, u)
+            out.sx = lerp(1.04, 1.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-pop" {
+        let s: f64 = 1.0
+        if p <= 0.30 { s = lerp(1.0, 0.7, seg_u(p, 0.0, 0.30, 1u8)) }
+        else if p <= 0.62 { s = lerp(0.7, 1.25, seg_u(p, 0.30, 0.62, 1u8)) }
+        else { s = lerp(1.25, 1.0, seg_u(p, 0.62, 1.0, 1u8)) }
+        out.sx = s
+        out.sy = s
+        return (out, false)
+    }
+    if move_name == "bi-pour" {
+        if p <= 0.35 { out.rot_deg = lerp(0.0, 22.0, seg_u(p, 0.0, 0.35, 4u8)) }
+        else if p <= 0.65 { out.rot_deg = lerp(22.0, -6.0, seg_u(p, 0.35, 0.65, 4u8)) }
+        else { out.rot_deg = lerp(-6.0, 0.0, seg_u(p, 0.65, 1.0, 4u8)) }
+        return (out, false)
+    }
+    if move_name == "bi-press" {
+        if p <= 0.40 {
+            let u = seg_u(p, 0.0, 0.40, 1u8)
+            out.ty = lerp(0.0, 1.0, u)
+            out.sx = lerp(1.0, 0.9, u)
+            out.sy = out.sx
+        } else if p <= 0.75 {
+            let u = seg_u(p, 0.40, 0.75, 1u8)
+            out.ty = lerp(1.0, 0.0, u)
+            out.sx = lerp(0.9, 1.04, u)
+            out.sy = out.sx
+        } else {
+            let u = seg_u(p, 0.75, 1.0, 1u8)
+            out.sx = lerp(1.04, 1.0, u)
+            out.sy = out.sx
+        }
+        return (out, false)
+    }
+    if move_name == "bi-pulse" {
+        if p <= 0.35 {
+            let u = seg_u(p, 0.0, 0.35, 1u8)
+            out.sx = lerp(1.0, 0.84, u)
+            out.sy = out.sx
+            out.opacity = lerp(1.0, 0.4, u)
+        } else if p <= 0.70 {
+            let u = seg_u(p, 0.35, 0.70, 1u8)
+            out.sx = lerp(0.84, 1.08, u)
+            out.sy = out.sx
+            out.opacity = lerp(0.4, 1.0, u)
+        } else {
+            let u = seg_u(p, 0.70, 1.0, 1u8)
+            out.sx = lerp(1.08, 1.0, u)
+            out.sy = out.sx
+        }
+        return (out, false)
+    }
+    if move_name == "bi-roll" {
+        if p <= 0.35 { out.rot_deg = lerp(0.0, -24.0, seg_u(p, 0.0, 0.35, 1u8)) }
+        else if p <= 0.70 { out.rot_deg = lerp(-24.0, 12.0, seg_u(p, 0.35, 0.70, 1u8)) }
+        else { out.rot_deg = lerp(12.0, 0.0, seg_u(p, 0.70, 1.0, 1u8)) }
+        return (out, false)
+    }
+    if move_name == "bi-seek" {
+        if p <= 0.20 {
+            let u = seg_u(p, 0.0, 0.20, 4u8)
+            out.tx = lerp(0.0, -2.0, u)
+            out.ty = lerp(0.0, -1.4, u)
+        } else if p <= 0.45 {
+            let u = seg_u(p, 0.20, 0.45, 4u8)
+            out.tx = lerp(-2.0, 1.6, u)
+            out.ty = lerp(-1.4, -2.0, u)
+        } else if p <= 0.70 {
+            let u = seg_u(p, 0.45, 0.70, 4u8)
+            out.tx = lerp(1.6, 1.8, u)
+            out.ty = lerp(-2.0, 1.2, u)
+        } else {
+            let u = seg_u(p, 0.70, 1.0, 4u8)
+            out.tx = lerp(1.8, 0.0, u)
+            out.ty = lerp(1.2, 0.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-spin" || move_name == "bi-turn" {
+        out.rot_deg = lerp(0.0, 360.0, seg_u(p, 0.0, 1.0, 3u8))
+        return (out, false)
+    }
+    if move_name == "bi-stretch" {
+        if p <= 0.40 {
+            let u = seg_u(p, 0.0, 0.40, 1u8)
+            out.sx = lerp(1.0, 1.12, u)
+            out.sy = lerp(1.0, 0.92, u)
+        } else if p <= 0.72 {
+            let u = seg_u(p, 0.40, 0.72, 1u8)
+            out.sx = lerp(1.12, 0.97, u)
+            out.sy = lerp(0.92, 1.03, u)
+        } else {
+            let u = seg_u(p, 0.72, 1.0, 1u8)
+            out.sx = lerp(0.97, 1.0, u)
+            out.sy = lerp(1.03, 1.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-sway" {
+        if p <= 0.25 { out.skew_x_deg = lerp(0.0, -9.0, seg_u(p, 0.0, 0.25, 4u8)) }
+        else if p <= 0.60 { out.skew_x_deg = lerp(-9.0, 7.0, seg_u(p, 0.25, 0.60, 4u8)) }
+        else if p <= 0.82 { out.skew_x_deg = lerp(7.0, -2.0, seg_u(p, 0.60, 0.82, 4u8)) }
+        else { out.skew_x_deg = lerp(-2.0, 0.0, seg_u(p, 0.82, 1.0, 4u8)) }
+        return (out, false)
+    }
+    if move_name == "bi-talk" {
+        if p <= 0.20 {
+            let u = seg_u(p, 0.0, 0.20, 1u8)
+            out.sx = lerp(1.0, 1.1, u)
+            out.sy = lerp(1.0, 0.9, u)
+        } else if p <= 0.40 {
+            let u = seg_u(p, 0.20, 0.40, 1u8)
+            out.sx = lerp(1.1, 0.96, u)
+            out.sy = lerp(0.9, 1.08, u)
+        } else if p <= 0.60 {
+            let u = seg_u(p, 0.40, 0.60, 1u8)
+            out.sx = lerp(0.96, 1.07, u)
+            out.sy = lerp(1.08, 0.95, u)
+        } else if p <= 0.80 {
+            let u = seg_u(p, 0.60, 0.80, 1u8)
+            out.sx = lerp(1.07, 0.99, u)
+            out.sy = lerp(0.95, 1.02, u)
+        } else {
+            let u = seg_u(p, 0.80, 1.0, 1u8)
+            out.sx = lerp(0.99, 1.0, u)
+            out.sy = lerp(1.02, 1.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-tilt" {
+        if p <= 0.25 { out.rot_deg = lerp(0.0, -9.0, seg_u(p, 0.0, 0.25, 1u8)) }
+        else if p <= 0.55 { out.rot_deg = lerp(-9.0, 6.0, seg_u(p, 0.25, 0.55, 1u8)) }
+        else if p <= 0.80 { out.rot_deg = lerp(6.0, -2.0, seg_u(p, 0.55, 0.80, 1u8)) }
+        else { out.rot_deg = lerp(-2.0, 0.0, seg_u(p, 0.80, 1.0, 1u8)) }
+        return (out, false)
+    }
+    if move_name == "bi-twinkle" {
+        if p <= 0.35 {
+            let u = seg_u(p, 0.0, 0.35, 1u8)
+            out.sx = lerp(1.0, 0.3, u)
+            out.sy = out.sx
+            out.rot_deg = lerp(0.0, -40.0, u)
+        } else if p <= 0.70 {
+            let u = seg_u(p, 0.35, 0.70, 1u8)
+            out.sx = lerp(0.3, 1.2, u)
+            out.sy = out.sx
+            out.rot_deg = lerp(-40.0, 8.0, u)
+        } else {
+            let u = seg_u(p, 0.70, 1.0, 1u8)
+            out.sx = lerp(1.2, 1.0, u)
+            out.sy = out.sx
+            out.rot_deg = lerp(8.0, 0.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-whirl" {
+        if p <= 0.65 {
+            let u = seg_u(p, 0.0, 0.65, 1u8)
+            out.rot_deg = lerp(0.0, 200.0, u)
+            out.sx = lerp(1.0, 1.15, u)
+            out.sy = out.sx
+        } else {
+            let u = seg_u(p, 0.65, 1.0, 1u8)
+            out.rot_deg = lerp(200.0, 180.0, u)
+            out.sx = lerp(1.15, 1.0, u)
+            out.sy = out.sx
+        }
+        return (out, false)
+    }
+    if move_name == "bi-wiggle" {
+        if p <= 0.20 { out.rot_deg = lerp(0.0, -13.0, seg_u(p, 0.0, 0.20, 1u8)) }
+        else if p <= 0.45 { out.rot_deg = lerp(-13.0, 11.0, seg_u(p, 0.20, 0.45, 1u8)) }
+        else if p <= 0.70 { out.rot_deg = lerp(11.0, -5.0, seg_u(p, 0.45, 0.70, 1u8)) }
+        else { out.rot_deg = lerp(-5.0, 0.0, seg_u(p, 0.70, 1.0, 1u8)) }
+        return (out, false)
+    }
+    if move_name == "bi-write" {
+        if p <= 0.24 { out.sx = lerp(1.0, 0.12, seg_u(p, 0.0, 0.24, 1u8)) }
+        else if p <= 0.76 { out.sx = lerp(0.12, 1.06, seg_u(p, 0.24, 0.76, 1u8)) }
+        else { out.sx = lerp(1.06, 1.0, seg_u(p, 0.76, 1.0, 1u8)) }
+        return (out, false)
+    }
+    if move_name == "bi-blink" {
+        // 45%: scaleY(0.12), ease-in-out
+        if p <= 0.45 {
+            out.sy = lerp(1.0, 0.12, seg_u(p, 0.0, 0.45, 4u8))
+        } else {
+            out.sy = lerp(0.12, 1.0, seg_u(p, 0.45, 1.0, 4u8))
+        }
+        return (out, false)
+    }
+    if move_name == "bi-look" {
+        // 20%,40%: translateX(-1.1px), 60%,80%: translateX(1.1px), ease-out
+        if p <= 0.20 {
+            out.tx = lerp(0.0, -1.1, seg_u(p, 0.0, 0.20, 1u8))
+        } else if p <= 0.40 {
+            out.tx = -1.1
+        } else if p <= 0.60 {
+            out.tx = lerp(-1.1, 1.1, seg_u(p, 0.40, 0.60, 1u8))
+        } else if p <= 0.80 {
+            out.tx = 1.1
+        } else {
+            out.tx = lerp(1.1, 0.0, seg_u(p, 0.80, 1.0, 1u8))
+        }
+        return (out, false)
+    }
+    if move_name == "bi-clap" {
+        // 15%: -2.6, 35%: 2.2, 55%: -1.4, 75%: 0.6, 100%: 0, ease-out
+        if p <= 0.15 {
+            out.tx = lerp(0.0, -2.6, seg_u(p, 0.0, 0.15, 1u8))
+        } else if p <= 0.35 {
+            out.tx = lerp(-2.6, 2.2, seg_u(p, 0.15, 0.35, 1u8))
+        } else if p <= 0.55 {
+            out.tx = lerp(2.2, -1.4, seg_u(p, 0.35, 0.55, 1u8))
+        } else if p <= 0.75 {
+            out.tx = lerp(-1.4, 0.6, seg_u(p, 0.55, 0.75, 1u8))
+        } else {
+            out.tx = lerp(0.6, 0.0, seg_u(p, 0.75, 1.0, 1u8))
+        }
+        return (out, false)
+    }
+    if move_name == "bi-launch" {
+        // 0%: rest -> 25%: (-1.6, 1.6) scale .96 -> 60%: (3.6, -3.6) -> 100%: rest
+        if p <= 0.25 {
+            let u = seg_u(p, 0.0, 0.25, 3u8)
+            out.tx = lerp(0.0, -1.6, u)
+            out.ty = lerp(0.0, 1.6, u)
+            out.sx = lerp(1.0, 0.96, u)
+            out.sy = out.sx
+        } else if p <= 0.60 {
+            let u = seg_u(p, 0.25, 0.60, 3u8)
+            out.tx = lerp(-1.6, 3.6, u)
+            out.ty = lerp(1.6, -3.6, u)
+            out.sx = lerp(0.96, 1.0, u)
+            out.sy = out.sx
+        } else {
+            let u = seg_u(p, 0.60, 1.0, 3u8)
+            out.tx = lerp(3.6, 0.0, u)
+            out.ty = lerp(-3.6, 0.0, u)
+        }
+        return (out, false)
+    }
+    if move_name == "bi-swing" {
+        // 15%: 15deg, 35%: -12deg, 55%: 8deg, 75%: -4deg, 100%: 0deg
+        if p <= 0.15 {
+            out.rot_deg = lerp(0.0, 15.0, seg_u(p, 0.0, 0.15, 1u8))
+        } else if p <= 0.35 {
+            out.rot_deg = lerp(15.0, -12.0, seg_u(p, 0.15, 0.35, 1u8))
+        } else if p <= 0.55 {
+            out.rot_deg = lerp(-12.0, 8.0, seg_u(p, 0.35, 0.55, 1u8))
+        } else if p <= 0.75 {
+            out.rot_deg = lerp(8.0, -4.0, seg_u(p, 0.55, 0.75, 1u8))
+        } else {
+            out.rot_deg = lerp(-4.0, 0.0, seg_u(p, 0.75, 1.0, 1u8))
+        }
+        return (out, false)
+    }
+    if move_name == "bi-rattle" || move_name == "bi-shake" {
+        // 15%: (-1.5, -3deg), 35%: (1.5, 3deg), 55%: (-1.1, -2deg), 78%: (0.7, 0deg), 100%: rest
+        if p <= 0.15 {
+            let u = seg_u(p, 0.0, 0.15, 0u8)
+            out.tx = lerp(0.0, -1.5, u)
+            out.rot_deg = lerp(0.0, -3.0, u)
+        } else if p <= 0.35 {
+            let u = seg_u(p, 0.15, 0.35, 0u8)
+            out.tx = lerp(-1.5, 1.5, u)
+            out.rot_deg = lerp(-3.0, 3.0, u)
+        } else if p <= 0.55 {
+            let u = seg_u(p, 0.35, 0.55, 0u8)
+            out.tx = lerp(1.5, -1.1, u)
+            out.rot_deg = lerp(3.0, -2.0, u)
+        } else if p <= 0.78 {
+            let u = seg_u(p, 0.55, 0.78, 0u8)
+            out.tx = lerp(-1.1, 0.7, u)
+            out.rot_deg = lerp(-2.0, 0.0, u)
+        } else {
+            let u = seg_u(p, 0.78, 1.0, 0u8)
+            out.tx = lerp(0.7, 0.0, u)
+        }
+        return (out, false)
+    }
+    if move_name.starts_with("bi-go ") {
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        if move_name == "bi-go bi-u" { dy = -3.0 }
+        else if move_name == "bi-go bi-d" { dy = 3.0 }
+        else if move_name == "bi-go bi-l" { dx = -3.0 }
+        else if move_name == "bi-go bi-r" { dx = 3.0 }
+        else if move_name == "bi-go bi-ul" { dx = -2.4; dy = -2.4 }
+        else if move_name == "bi-go bi-ur" { dx = 2.4; dy = -2.4 }
+        else if move_name == "bi-go bi-dl" { dx = -2.4; dy = 2.4 }
+        else if move_name == "bi-go bi-dr" { dx = 2.4; dy = 2.4 }
+        // 22%: (-0.35*d) -> 60%: (+d) -> 100%: 0
+        if p <= 0.22 {
+            let u = seg_u(p, 0.0, 0.22, 2u8)
+            out.tx = lerp(0.0, dx * -0.35, u)
+            out.ty = lerp(0.0, dy * -0.35, u)
+        } else if p <= 0.60 {
+            let u = seg_u(p, 0.22, 0.60, 2u8)
+            out.tx = lerp(dx * -0.35, dx, u)
+            out.ty = lerp(dy * -0.35, dy, u)
+        } else {
+            let u = seg_u(p, 0.60, 1.0, 2u8)
+            out.tx = lerp(dx, 0.0, u)
+            out.ty = lerp(dy, 0.0, u)
+        }
+        return (out, false)
+    }
+    (out, true)
+}
+
+/// Evaluates body + blood motion at `time_s` since hover start.
+pub fn sample_icon(move_name: str, time_s: f64, hovering: bool, reduced_motion: bool) -> MotionSample {
+    if reduced_motion || time_s < 0.0 {
+        return MotionSample { body: pose_identity(), blood: blood_pose_rest(), done: true }
+    }
+    let (body, b_done) = sample_move(move_name, time_s)
+    let (blood, l_done) = sample_blood(time_s, hovering, false)
+    MotionSample { body, blood, done: b_done && l_done }
+}
+
+/// Part stagger delay in seconds (`70ms * i`, `90ms * i` for `bi-pulse`).
+pub fn part_delay(move_name: str, index: u64) -> f64 {
+    let step = if move_name == "bi-pulse" { 0.09 } else { 0.07 }
+    index.to_f64() * step
+}
+
+/// Evaluates a loose part at hover time `time_s`.
+pub fn sample_part(move_name: str, index: u64, time_s: f64, reduced_motion: bool) -> (Pose, bool) {
+    if reduced_motion || time_s < 0.0 {
+        return (pose_identity(), true)
+    }
+    let dur = move_duration(move_name)
+    if dur <= 0.0 {
+        return (pose_identity(), true)
+    }
+    let delay = part_delay(move_name, index)
+    if time_s < delay {
+        return (pose_identity(), false)
+    }
+    sample_move(move_name, time_s - delay)
+}

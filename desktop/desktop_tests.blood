@@ -1,0 +1,191 @@
+namespace blood_icons_desktop
+
+priv fn count_red_pixels(f: Frame) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 3 < f.pixels.len() {
+        let r = f.pixels[i].to_u64()
+        let g = f.pixels[i + 1].to_u64()
+        let a = f.pixels[i + 3].to_u64()
+        if a > 128 && r > g + 80 { n += 1 }
+        i += 4
+    }
+    n
+}
+
+priv fn count_visible_pixels(f: Frame) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 3 < f.pixels.len() {
+        if f.pixels[i + 3] > 32u8 { n += 1 }
+        i += 4
+    }
+    n
+}
+
+priv fn near(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+test "parse_row decodes camera, rocket, bell, and arrow-right" {
+    let .Some(cam) = parse_row(blood_icons.art.CAMERA) else { assert false; return }
+    assert cam.slug == "camera" && cam.move_name == "bi-blink" && cam.has_vessel() && cam.parts.len() >= 1
+    assert cam.parts[0].move_name == "bi-look"
+    let .Some(rocket) = parse_row(blood_icons.art.ROCKET) else { assert false; return }
+    assert rocket.slug == "rocket" && rocket.move_name == "bi-launch" && rocket.has_vessel()
+    let .Some(bell) = parse_row(blood_icons.art.BELL) else { assert false; return }
+    assert bell.slug == "bell" && bell.move_name == "bi-swing" && bell.has_vessel() && bell.parts.len() == 1
+    assert bell.parts[0].move_name == "bi-clap"
+    let .Some(arrow) = parse_row(blood_icons.art.ARROW_RIGHT) else { assert false; return }
+    assert arrow.slug == "arrow-right" && arrow.move_name == "bi-go bi-r" && !arrow.has_vessel()
+}
+
+test "keyframe values match CSS stops for slosh, launch, swing, rattle, and go" {
+    // slosh stops
+    let (b0, d0) = sample_blood(0.0, true, false)
+    assert !d0 && near(b0.tx, 0.0, 0.01) && near(b0.ty, 0.0, 0.01)
+    let (b25, _) = sample_blood(0.225, true, false)
+    assert near(b25.tx, -5.0, 0.01) && near(b25.ty, -4.6, 0.01) && near(b25.rot_deg, 9.0, 0.01)
+    let (b50, _) = sample_blood(0.45, true, false)
+    assert near(b50.tx, -9.0, 0.01) && near(b50.ty, -2.4, 0.01) && near(b50.rot_deg, -7.0, 0.01)
+    let (b75, _) = sample_blood(0.675, true, false)
+    assert near(b75.tx, -7.0, 0.01) && near(b75.ty, -3.4, 0.01) && near(b75.rot_deg, 3.0, 0.01)
+    let (bend, dend) = sample_blood(0.95, true, false)
+    assert dend && near(bend.tx, -7.8, 0.01) && near(bend.ty, -3.0, 0.01)
+
+    // launch stops (0.7s)
+    let (l25, ld) = sample_move("bi-launch", 0.175)
+    assert !ld && near(l25.tx, -1.6, 0.01) && near(l25.ty, 1.6, 0.01) && near(l25.sx, 0.96, 0.01)
+    let (l60, _) = sample_move("bi-launch", 0.42)
+    assert near(l60.tx, 3.6, 0.01) && near(l60.ty, -3.6, 0.01)
+    let (_, ldone) = sample_move("bi-launch", 0.7)
+    assert ldone
+
+    // swing stops (0.9s)
+    let (s15, _) = sample_move("bi-swing", 0.135)
+    assert near(s15.rot_deg, 15.0, 0.01)
+    let (s35, _) = sample_move("bi-swing", 0.315)
+    assert near(s35.rot_deg, -12.0, 0.01)
+
+    // go right stops (0.55s)
+    let (g22, _) = sample_move("bi-go bi-r", 0.121)
+    assert near(g22.tx, -1.05, 0.01) && near(g22.ty, 0.0, 0.01)
+    let (g60, _) = sample_move("bi-go bi-r", 0.33)
+    assert near(g60.tx, 3.0, 0.01) && near(g60.ty, 0.0, 0.01)
+
+    // blink (0.45s) and look (0.9s) stops for camera
+    let (bl45, _) = sample_move("bi-blink", 0.2025)
+    assert near(bl45.sy, 0.12, 0.01)
+    let (lk20, _) = sample_move("bi-look", 0.18)
+    assert near(lk20.tx, -1.1, 0.01)
+    let (lk60, _) = sample_move("bi-look", 0.54)
+    assert near(lk60.tx, 1.1, 0.01)
+
+    // reduced motion always settles immediately
+    let rm = sample_icon("bi-launch", 0.2, true, true)
+    assert rm.done && near(rm.body.tx, 0.0, 0.001) && near(rm.blood.tx, 0.0, 0.001)
+}
+
+test "fill 0 is outline only, fill 1 is full, and mid-motion differs from idle" {
+    let ink = svg.rgba(0xf4u8, 0xf4u8, 0xf5u8, 0xffu8)
+    let blood = default_blood_color()
+    let dry = render(blood_icons.art.ROCKET, Options { size_pt: 48.0, ink, blood, fill: .Some(0.0) })
+    let mid = render(blood_icons.art.ROCKET, Options { size_pt: 48.0, ink, blood })
+    let full = render(blood_icons.art.ROCKET, Options { size_pt: 48.0, ink, blood, fill: .Some(1.0) })
+    assert dry.done && mid.done && full.done
+    assert count_visible_pixels(dry) > 100
+    assert count_red_pixels(dry) == 0
+    assert count_red_pixels(mid) > 30
+    assert count_red_pixels(full) > count_red_pixels(mid)
+
+    // Camera (vessel + blink/look part) renders crisp outline, fill, and full states.
+    let cdry = render(blood_icons.art.CAMERA, Options { size_pt: 48.0, ink, blood, fill: .Some(0.0) })
+    let cmid = render(blood_icons.art.CAMERA, Options { size_pt: 48.0, ink, blood })
+    let cfull = render(blood_icons.art.CAMERA, Options { size_pt: 48.0, ink, blood, fill: .Some(1.0) })
+    assert count_red_pixels(cdry) == 0
+    assert count_red_pixels(cmid) > 40
+    assert count_red_pixels(cfull) > count_red_pixels(cmid)
+    let cmove = render(blood_icons.art.CAMERA, Options { size_pt: 48.0, pad_pt: 6.0, ink, blood, time_s: 0.2025, hovering: true })
+    let cidle = render(blood_icons.art.CAMERA, Options { size_pt: 48.0, pad_pt: 6.0, ink, blood })
+    assert !cmove.done && cidle.done && cmove.pixels != cidle.pixels
+
+    // Open icon (arrow-right) also respects fill 0 and fill 1.
+    let adry = render(blood_icons.art.ARROW_RIGHT, Options { size_pt: 48.0, ink, blood, fill: .Some(0.0) })
+    let afull = render(blood_icons.art.ARROW_RIGHT, Options { size_pt: 48.0, ink, blood, fill: .Some(1.0) })
+    assert count_red_pixels(adry) == 0
+    assert count_red_pixels(afull) > 40
+
+    // Moving frame differs from idle and reports done == false.
+    let moving = render(blood_icons.art.ROCKET, Options { size_pt: 48.0, pad_pt: 6.0, ink, blood, time_s: 0.42, hovering: true })
+    let idle = render(blood_icons.art.ROCKET, Options { size_pt: 48.0, pad_pt: 6.0, ink, blood })
+    assert !moving.done && idle.done
+    assert moving.pixels != idle.pixels
+}
+
+test "all 43 moves have durations, settle cleanly, and match CSS keyframe stops" {
+    let names = [
+        "bi-beat", "bi-blink", "bi-bounce", "bi-clap", "bi-drive", "bi-fall", "bi-flap", "bi-flicker",
+        "bi-flip", "bi-float", "bi-go bi-d", "bi-go bi-dl", "bi-go bi-dr", "bi-go bi-l", "bi-go bi-r",
+        "bi-go bi-u", "bi-go bi-ul", "bi-go bi-ur", "bi-guard", "bi-hop", "bi-launch", "bi-lift",
+        "bi-look", "bi-nudge", "bi-open", "bi-pop", "bi-pour", "bi-press", "bi-pulse", "bi-rattle",
+        "bi-roll", "bi-seek", "bi-shake", "bi-spin", "bi-stretch", "bi-sway", "bi-swing", "bi-talk",
+        "bi-turn", "bi-twinkle", "bi-whirl", "bi-wiggle", "bi-write",
+    ]
+    for m in names {
+        let dur = move_duration(m)
+        assert dur > 0.0
+        let (_, mid_done) = sample_move(m, dur * 0.25)
+        assert !mid_done
+        let (_, end_done) = sample_move(m, dur)
+        assert end_done
+    }
+
+    let (bt, _) = sample_move("bi-beat", 0.7 * 0.18)
+    assert near(bt.sx, 1.16, 0.01)
+    let (bn, _) = sample_move("bi-bounce", 0.6 * 0.35)
+    assert near(bn.ty, -2.2, 0.01)
+    let (fl, _) = sample_move("bi-flip", 0.7 * 0.5)
+    assert near(fl.sx, -1.0, 0.01)
+    let (fk, _) = sample_move("bi-flicker", 0.6 * 0.12)
+    assert near(fk.opacity, 0.65, 0.01)
+    let (pp, _) = sample_move("bi-pop", 0.6 * 0.62)
+    assert near(pp.sx, 1.25, 0.01)
+    let (pr, _) = sample_move("bi-pour", 0.9 * 0.35)
+    assert near(pr.rot_deg, 22.0, 0.01)
+    let (sp, _) = sample_move("bi-spin", 0.8 * 0.5)
+    assert sp.rot_deg > 200.0 && sp.rot_deg < 360.0
+    let (sp0, _) = sample_move("bi-spin", 0.0)
+    assert near(sp0.rot_deg, 0.0, 0.01)
+    let (wg, _) = sample_move("bi-wiggle", 0.6 * 0.2)
+    assert near(wg.rot_deg, -13.0, 0.01)
+    let (tw, _) = sample_move("bi-twinkle", 0.6 * 0.35)
+    assert near(tw.sx, 0.3, 0.01) && near(tw.rot_deg, -40.0, 0.01)
+    let (op, _) = sample_move("bi-open", 0.7 * 0.3)
+    assert near(op.skew_y_deg, -7.0, 0.01) && near(op.sx, 0.86, 0.01)
+    let (cl, _) = sample_move("bi-clap", 0.9 * 0.15)
+    assert near(cl.tx, -2.6, 0.01)
+    let (fa, _) = sample_move("bi-fall", 0.6 * 0.34)
+    assert near(fa.ty, 3.0, 0.01) && near(fa.opacity, 0.0, 0.01)
+}
+
+test "all 2234 icon rows decode cleanly with desktop parser" {
+    let checked: u64 = 0
+    for name in blood_icons.NAMES.split(" ") {
+        let row = blood_icons.named(name)
+        let .Some(icon) = parse_row(row) else { assert false; return }
+        assert !icon.slug.is_empty()
+        assert move_duration(icon.move_name) > 0.0
+        for p in icon.parts {
+            assert move_duration(p.move_name) > 0.0
+        }
+        checked += 1
+    }
+    for name in blood_icons.OWN.split(" ") {
+        let row = blood_icons.named(name)
+        let .Some(icon) = parse_row(row) else { assert false; return }
+        assert move_duration(icon.move_name) > 0.0
+        checked += 1
+    }
+    assert checked == 2234
+}

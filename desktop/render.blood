@@ -1,0 +1,324 @@
+/// Renders a parsed Blood Icon into a straight-RGBA8 pixel buffer using `pkg/svg`.
+namespace blood_icons_desktop
+
+/// Stroke weight matching `style/icons.css` (`0`, `.4`, `.9`).
+@derive(Copy, Eq)
+pub enum Weight { Light, Regular, Bold }
+
+pub fn weight_width(w: Weight) -> f64 {
+    match w {
+        .Light => 0.0,
+        .Regular => 0.4,
+        .Bold => 0.9,
+    }
+}
+
+/// Options controlling one rendered frame.
+@derive(Copy)
+pub struct Options {
+    /// Icon box size in logical points.
+    pub size_pt: f64 = 24.0,
+    /// Padding around the 24x24 box in logical points so motion overflow is not clipped.
+    pub pad_pt: f64 = 0.0,
+    /// Display backing scale (1.0 = 100%, 1.5 = 150%, 2.0 = 200%).
+    pub scale: f64 = 1.0,
+    /// Outline colour (CSS `currentColor`).
+    pub ink: svg.Rgba8,
+    /// Liquid colour (CSS `--blood-icon-ink`, default `#cf1a30`).
+    pub blood: svg.Rgba8,
+    pub weight: Weight = .Regular,
+    /// Explicit fill in `0.0..=1.0` (`0.0` = dry outline, `1.0` = full); `.None` uses the icon's rest level.
+    pub fill: Option<f64> = .None,
+    /// Seconds since hover started; `< 0.0` renders idle at rest.
+    pub time_s: f64 = -1.0,
+    /// True while pointer/focus stays on the icon (keeps hovered liquid rise after slosh settles).
+    pub hovering: bool = false,
+    /// When true, renders the still frame with `done: true`.
+    pub reduced_motion: bool = false,
+}
+
+pub fn default_blood_color() -> svg.Rgba8 {
+    svg.rgba(0xcfu8, 0x1au8, 0x30u8, 0xffu8)
+}
+
+/// Rendered straight-RGBA8 frame ready for `Window.upload_image` / `Window.replace_image`.
+pub struct Frame {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+    /// True when the animation has settled and the app may stop redrawing.
+    pub done: bool,
+}
+
+/// Reusable scratch buffers for animating icons without per-frame reallocations.
+pub struct Renderer {
+    wave: svg.PathBuf,
+    stroke_out: svg.PathBuf,
+    rsc: svg.RasterScratch,
+    ssc: svg.StrokeScratch,
+    mask: svg.Canvas,
+    layer: svg.Canvas,
+    out: svg.Canvas,
+    rgba: Vec<u8>,
+    cur_w: u64,
+    cur_h: u64,
+}
+
+pub fn renderer_new() -> Renderer {
+    Renderer {
+        wave: wave_path(),
+        stroke_out: svg.path_buf_new(128),
+        rsc: svg.raster_scratch_new(1, 1),
+        ssc: svg.stroke_scratch_new(),
+        mask: svg.canvas_try_new(1, 1) ?? svg.Canvas { width: 1, height: 1, pixels: Vec.filled<u8>(4, 0) },
+        layer: svg.canvas_try_new(1, 1) ?? svg.Canvas { width: 1, height: 1, pixels: Vec.filled<u8>(4, 0) },
+        out: svg.canvas_try_new(1, 1) ?? svg.Canvas { width: 1, height: 1, pixels: Vec.filled<u8>(4, 0) },
+        rgba: Vec.with_capacity_u8(4),
+        cur_w: 1,
+        cur_h: 1,
+    }
+}
+
+priv fn ensure_size(mut r: Renderer, w: u64, h: u64) {
+    if r.cur_w == w && r.cur_h == h { return }
+    let bytes = w * h * 4
+    r.rsc = svg.raster_scratch_new(w, h)
+    r.mask = svg.Canvas { width: w, height: h, pixels: Vec.filled<u8>(bytes, 0) }
+    r.layer = svg.Canvas { width: w, height: h, pixels: Vec.filled<u8>(bytes, 0) }
+    r.out = svg.Canvas { width: w, height: h, pixels: Vec.filled<u8>(bytes, 0) }
+    r.cur_w = w
+    r.cur_h = h
+}
+
+priv fn round_px(v: f64) -> u64 {
+    let n = (v + 0.5).to_i64()
+    if n < 1 { 1u64 } else { n.to_u64() }
+}
+
+priv fn fill_and_stroke(
+    mut target: svg.Canvas,
+    mut rsc: svg.RasterScratch,
+    mut ssc: svg.StrokeScratch,
+    mut stroke_out: svg.PathBuf,
+    path: svg.PathBuf,
+    tf: svg.Transform,
+    color_premul: u32,
+    sw: f64,
+) {
+    svg.raster_fill_solid(mut target, path, tf, .NonZero, color_premul, mut rsc)
+    if sw > 0.0 {
+        stroke_out.clear()
+        let st = svg.StrokeStyle { width: sw, cap: .Round, join: .Round, miter_limit: 4.0 }
+        svg.expand_stroke(path, st, 0.08, mut ssc, mut stroke_out)
+        svg.raster_fill_solid(mut target, stroke_out, tf, .NonZero, color_premul, mut rsc)
+    }
+}
+
+/// Multiplies every premultiplied pixel of `src` by `mask`'s alpha byte (`0..=255`).
+priv fn apply_alpha_mask(mut src: svg.Canvas, mask: svg.Canvas) {
+    let n = if src.pixels.len() < mask.pixels.len() { src.pixels.len() } else { mask.pixels.len() }
+    let i: u64 = 0
+    while i + 3 < n {
+        let ma = mask.pixels[i + 3].to_u32()
+        if ma == 0u32 {
+            src.pixels[i] = 0u8
+            src.pixels[i + 1] = 0u8
+            src.pixels[i + 2] = 0u8
+            src.pixels[i + 3] = 0u8
+        } else if ma < 255u32 {
+            src.pixels[i] = ((src.pixels[i].to_u32() * ma + 127u32) / 255u32).to_u8()
+            src.pixels[i + 1] = ((src.pixels[i + 1].to_u32() * ma + 127u32) / 255u32).to_u8()
+            src.pixels[i + 2] = ((src.pixels[i + 2].to_u32() * ma + 127u32) / 255u32).to_u8()
+            src.pixels[i + 3] = ((src.pixels[i + 3].to_u32() * ma + 127u32) / 255u32).to_u8()
+        }
+        i += 4
+    }
+}
+
+/// Re-tints premultiplied `src` pixels below the dipped line `(0, ly) -> (24, ry)` from ink to blood.
+priv fn dip_layer(
+    mut src: svg.Canvas,
+    blood_premul: u32,
+    y_left_px: f64,
+    y_right_px: f64,
+    x0_px: f64,
+    span_x_px: f64,
+) {
+    let br = (blood_premul & 0xffu32).to_f64()
+    let bg = ((blood_premul >> 8) & 0xffu32).to_f64()
+    let bb = ((blood_premul >> 16) & 0xffu32).to_f64()
+    let ba = ((blood_premul >> 24) & 0xffu32).to_f64()
+    let dy = y_right_px - y_left_px
+    let w = src.width
+    let h = src.height
+    let y: u64 = 0
+    while y < h {
+        let py = y.to_f64() + 0.5
+        let x: u64 = 0
+        while x < w {
+            let off = (y * w + x) * 4
+            let a = src.pixels[off + 3].to_u32()
+            if a > 0u32 {
+                let px = x.to_f64() + 0.5
+                let u = if span_x_px > 0.0 { (px - x0_px) / span_x_px } else { 0.0 }
+                let line_y = y_left_px + dy * u
+                // Signed distance below the line (+1 inside wet region, -1 inside dry region).
+                let sd = py - line_y
+                let wet = clamp01(0.5 + sd)
+                if wet > 0.0 {
+                    let af = a.to_f64() / 255.0
+                    let ir = src.pixels[off].to_f64()
+                    let ig = src.pixels[off + 1].to_f64()
+                    let ib = src.pixels[off + 2].to_f64()
+                    let wr = br * af
+                    let wg = bg * af
+                    let wb = bb * af
+                    let wa = ba * af
+                    let dry = 1.0 - wet
+                    src.pixels[off] = (ir * dry + wr * wet + 0.5).to_u8()
+                    src.pixels[off + 1] = (ig * dry + wg * wet + 0.5).to_u8()
+                    src.pixels[off + 2] = (ib * dry + wb * wet + 0.5).to_u8()
+                    src.pixels[off + 3] = (a.to_f64() * dry + wa * wet + 0.5).to_u8()
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Computes the resting wave Y in viewBox px from `opts.fill` or the icon's natural level.
+priv fn base_level_y(icon: ParsedIcon, fill: Option<f64>) -> f64 {
+    match fill {
+        .None => icon.level,
+        .Some(f) => {
+            let cf = clamp01(f)
+            // `0.0` sits just below 24 (dry); `1.0` sits above 0 (full even with wave troughs).
+            25.2 - cf * 27.0
+        }
+    }
+}
+
+/// Renders `icon` with `opts` reusing `r`'s scratch buffers.
+pub fn Renderer.render(mut r: Renderer, icon: ParsedIcon, opts: Options) -> Frame {
+    r.render_move(icon, icon.move_name, opts)
+}
+
+/// Renders `icon` playing `move_name` instead of its default body move (for example `"bi-shake"`).
+pub fn Renderer.render_move(mut r: Renderer, icon: ParsedIcon, move_name: str, opts: Options) -> Frame {
+    let sc = if opts.scale > 0.0 { opts.scale } else { 1.0 }
+    let size = if opts.size_pt > 0.0 { opts.size_pt } else { 24.0 }
+    let pad = if opts.pad_pt > 0.0 { opts.pad_pt } else { 0.0 }
+    let px_w = round_px((size + pad * 2.0) * sc)
+    let px_h = round_px((size + pad * 2.0) * sc)
+    ensure_size(mut r, px_w, px_h)
+    svg.canvas_clear(mut r.out, 0u32)
+
+    let vb_scale = (size * sc) / 24.0
+    let pad_px = pad * sc
+    let base_tf = svg.tf_mul(svg.tf_translate(pad_px, pad_px), svg.tf_scale(vb_scale, vb_scale))
+
+    let sample = sample_icon(move_name, opts.time_s, opts.hovering, opts.reduced_motion)
+    let done = sample.done
+    let (ox, oy) = body_origin(move_name)
+    let body_tf = svg.tf_mul(base_tf, pose_transform(sample.body, ox, oy))
+
+    let ink_premul = svg.pack_premul(opts.ink, sample.body.opacity)
+    let blood_premul = svg.pack_premul(opts.blood, sample.body.opacity)
+    let sw = weight_width(opts.weight)
+    let show_blood = match opts.fill { .Some(f) => f > 0.0, .None => true }
+    let lvl_y = base_level_y(icon, opts.fill)
+
+    if icon.has_vessel() {
+        // 1. Clipped liquid inside vessel.
+        if show_blood {
+            svg.canvas_clear(mut r.mask, 0u32)
+            svg.raster_fill_solid(mut r.mask, icon.room, body_tf, .NonZero, 0xFFFF_FFFFu32, mut r.rsc)
+
+            svg.canvas_clear(mut r.layer, 0u32)
+            let wave_pose = Pose {
+                tx: sample.blood.tx,
+                ty: lvl_y + sample.blood.ty,
+                rot_deg: sample.blood.rot_deg,
+                sx: 1.0,
+                sy: 1.0,
+                skew_x_deg: 0.0,
+                skew_y_deg: 0.0,
+                opacity: 1.0,
+            }
+            // Match CSS: `.bi-blood` rotates around viewBox (12, 12) after `translate(0, level)`.
+            let blood_tf = if opts.fill is .Some(f) && f >= 1.0 {
+                // At 100% fill, fill the whole vessel with zero exposed wave trough.
+                body_tf
+            } else {
+                let b_inner = svg.tf_mul(svg.tf_translate(12.0 + wave_pose.tx, 12.0 + sample.blood.ty),
+                    svg.tf_mul(svg.tf_rotate_deg(wave_pose.rot_deg),
+                        svg.tf_translate(-12.0, -12.0 + lvl_y)))
+                svg.tf_mul(body_tf, b_inner)
+            }
+            let shape = if opts.fill is .Some(f) && f >= 1.0 { icon.room } else { r.wave }
+            svg.raster_fill_solid(mut r.layer, shape, blood_tf, .NonZero, blood_premul, mut r.rsc)
+            apply_alpha_mask(mut r.layer, r.mask)
+            svg.composite_layer(mut r.out, r.layer, 1.0)
+        }
+
+        // 2. Body ink outline.
+        if !icon.ink.is_empty() {
+            fill_and_stroke(mut r.out, mut r.rsc, mut r.ssc, mut r.stroke_out, icon.ink, body_tf, ink_premul, sw)
+        }
+
+        // 3. Loose parts with independent stagger & pivot.
+        for p in icon.parts {
+            let (ppose, pdone) = sample_part(p.move_name, p.index, opts.time_s, opts.reduced_motion)
+            if !pdone { done = false }
+            let (px, py) = match (p.origin_x, p.origin_y) {
+                (.Some(x), .Some(y)) => (x, y),
+                _ => {
+                    let bb = svg.path_bbox(p.ink)
+                    ((bb.min_x + bb.max_x) * 0.5, (bb.min_y + bb.max_y) * 0.5)
+                }
+            }
+            let part_tf = svg.tf_mul(body_tf, pose_transform(ppose, px, py))
+            let part_ink = svg.pack_premul(opts.ink, sample.body.opacity * ppose.opacity)
+            fill_and_stroke(mut r.out, mut r.rsc, mut r.ssc, mut r.stroke_out, p.ink, part_tf, part_ink, sw)
+        }
+    } else {
+        // Open drawing: render body + parts once in ink, then dip below the tilted meniscus.
+        svg.canvas_clear(mut r.layer, 0u32)
+        if !icon.ink.is_empty() {
+            fill_and_stroke(mut r.layer, mut r.rsc, mut r.ssc, mut r.stroke_out, icon.ink, body_tf, ink_premul, sw)
+        }
+        for p in icon.parts {
+            let (ppose, pdone) = sample_part(p.move_name, p.index, opts.time_s, opts.reduced_motion)
+            if !pdone { done = false }
+            let (px, py) = match (p.origin_x, p.origin_y) {
+                (.Some(x), .Some(y)) => (x, y),
+                _ => {
+                    let bb = svg.path_bbox(p.ink)
+                    ((bb.min_x + bb.max_x) * 0.5, (bb.min_y + bb.max_y) * 0.5)
+                }
+            }
+            let part_tf = svg.tf_mul(body_tf, pose_transform(ppose, px, py))
+            let part_ink = svg.pack_premul(opts.ink, sample.body.opacity * ppose.opacity)
+            fill_and_stroke(mut r.layer, mut r.rsc, mut r.ssc, mut r.stroke_out, p.ink, part_tf, part_ink, sw)
+        }
+        if show_blood {
+            let ly_px = pad_px + (lvl_y + sample.blood.left_dy) * vb_scale
+            let ry_px = pad_px + (lvl_y + sample.blood.right_dy) * vb_scale
+            dip_layer(mut r.layer, blood_premul, ly_px, ry_px, pad_px, size * sc)
+        }
+        svg.composite_layer(mut r.out, r.layer, 1.0)
+    }
+
+    svg.canvas_to_rgba8(r.out, mut r.rgba)
+    Frame { width: px_w, height: px_h, pixels: r.rgba.clone(), done }
+}
+
+/// Convenience helper for one-off renders.
+pub fn render(row: str, opts: Options) -> Frame {
+    let .Some(icon) = parse_row(row) else {
+        return Frame { width: 0, height: 0, pixels: [], done: true }
+    }
+    let r = renderer_new()
+    r.render(icon, opts)
+}

@@ -77,6 +77,31 @@ blood test
 
 Edit the sources above to regenerate `src/art/`, `src/moves.blood`, `src/style.blood` and `pack/`. The Lucide import generates `src/lucide.blood`.
 
+## Desktop apps (ShareX fork)
+
+This fork adds `desktop/` (`blood_icons_desktop`), a pure-Blood native renderer and CSS-faithful motion engine for all 2,234 icons with no HTML, CSS, or browser. It reuses `ShareX/blood` `pkg/svg` for analytic anti-aliased rendering and `pkg/motion` for exact CSS `cubic-bezier` curves, and keeps upstream `src/` files untouched (see [PATCHES.md](PATCHES.md)).
+
+```blood
+let renderer = blood_icons_desktop.renderer_new()
+let .Some(icon) = blood_icons_desktop.parse_row(blood_icons.art.CAMERA) else { return }
+let frame = renderer.render(icon, blood_icons_desktop.Options {
+    size_pt: 24.0,
+    pad_pt: 4.0,
+    scale: 2.0,
+    ink: svg.rgba(244u8, 244u8, 245u8, 255u8),
+    blood: blood_icons_desktop.default_blood_color(),
+    weight: .Regular,
+    fill: .Some(1.0),      // 0.0 outline only, 1.0 full, .None icon rest level
+    time_s: -1.0,          // >= 0.0 seconds since hover started
+    hovering: false,
+    reduced_motion: false,
+})
+// Upload frame.pixels (straight RGBA8, frame.width x frame.height) via ui.Window.replace_image.
+// Stop redrawing when frame.done is true.
+```
+
+Use `renderer.render_move(icon, "bi-shake", opts)` to play a specific move on any icon (for example a missing tool). Run `blood test desktop/` for parser, keyframe, and full-catalogue tests, and build `desktop/demo` for the interactive window preview (`--headless-render out.png`).
+
 ## Bug reports
 
 [Bug reports](https://github.com/decocereus/blood-icons/issues/new) are welcome. We don’t accept pull requests.
